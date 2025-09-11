@@ -1,11 +1,12 @@
 import asyncio
 import logging
-import logging.handlers  # <<< ИЗМЕНЕНИЕ
+import logging.handlers
 import sqlite3
 import datetime as dt
 from zoneinfo import ZoneInfo
 import os
 import glob
+from typing import Callable, Dict, Any, Awaitable
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, InlineKeyboardMarkup, \
@@ -15,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from openpyxl import Workbook
@@ -24,24 +26,53 @@ from openpyxl.styles import PatternFill
 
 TEST_MODE = False  # False для боевого режима
 TOKEN = "" # ВАШ ТОКЕН
-GROUP_ID =   # id группы, куда слать отчёты и уведомления о низких оценках
-LOG_CHAT_ID =   # id чата для детального логирования (можно отдельный чат)
+GROUP_ID =   # id группы, куда слать отчёты и уведомления о низких оценках 
+LOG_CHAT_ID =   # id чата для детального логирования для админа (можно отдельный чат)
 
 TZ = ZoneInfo("Europe/Moscow")
 
 DB_PATH = "data.db"
-LOG_FILE = "bot_logs.log" # <<< ИЗМЕНЕНИЕ
+LOG_FILE = "bot_logs.log"
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 router = Router()
 dp.include_router(router)
 
+# <<< НОВЫЙ БЛОК: MIDDLEWARE ДЛЯ ПРОВЕРКИ РАБОЧЕГО ВРЕМЕНИ (ФИНАЛЬНАЯ ВЕРСИЯ) >>>
+class OperatingTimeMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[Message, Dict[str, Any]], Awaitable[Any]],
+        event: Message, # Here, 'event' is actually the raw 'Update' object
+        data: Dict[str, Any]
+    ) -> Any:
+        # We extract the message from the 'Update' object. 
+        # If the update is not a message (e.g., callback_query), message will be None.
+        message = event.message
+
+        # If it's not a message or not a private chat, we don't need to check the time.
+        if not message or message.chat.type != "private":
+            return await handler(event, data)
+        
+        # Now we know it's a private message and can check the day
+        current_day = dt.datetime.now(TZ).weekday()
+        allowed_days = [0, 4, 5, 6]  # Mon, Fri, Sat, Sun
+
+        if current_day not in allowed_days:
+            await message.answer(
+                "🤖 Бот принимает ответы на опрос с пятницы по понедельник.\n\n"
+                "Пожалуйста, возвращайтесь в это время. Спасибо!"
+            )
+            # Stop processing
+            return
+        
+        # If the day is allowed, continue
+        return await handler(event, data)
+
 # Глобальные переменные для отслеживания состояния напоминаний
 reminder_count = {}  # {user_id: count}
 
-
-# <<< ИЗМЕНЕНИЕ: Старая функция send_log удалена, добавлена новая система логирования >>>
 def setup_logging():
     """Настройка логирования в файл и консоль."""
     log_format = "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
@@ -93,16 +124,15 @@ async def send_and_clear_logs():
             await bot.send_message(LOG_CHAT_ID, f"Критическая ошибка при работе с логами: {e}")
         except Exception as inner_e:
             logging.error(f"Не удалось даже отправить сообщение о критической ошибке логов: {inner_e}")
-# <<< КОНЕЦ БЛОКА ИЗМЕНЕНИЙ >>>
 
 def cleanup_old_reports():
     """Удаление старых отчетов, оставляем только 2 последних"""
     try:
         reports = glob.glob("Отчет_*.xlsx")
-        reports.sort(key=os.path.getctime, reverse=True)  # Сортируем по дате создания
+        reports.sort(key=os.path.getctime, reverse=True)
 
         if len(reports) > 2:
-            for old_report in reports[2:]:  # Удаляем все кроме 2 последних
+            for old_report in reports[2:]:
                 os.remove(old_report)
                 logging.info(f"Удален старый отчет: {old_report}")
 
@@ -192,7 +222,6 @@ async def delete_nonresponders():
         logging.info("Нет пользователей для удаления")
         return
 
-    # Отправляем уведомление удаляемым пользователям
     for uid in nonresponders:
         try:
             await bot.send_message(
@@ -204,7 +233,6 @@ async def delete_nonresponders():
         except Exception as e:
             logging.warning(f"Не удалось отправить уведомление пользователю {uid}: {e}")
 
-    # Удаляем из базы
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
@@ -220,7 +248,6 @@ async def delete_nonresponders():
     conn.commit()
     conn.close()
 
-    # Очищаем счетчики
     global reminder_count
     for uid in nonresponders:
         reminder_count.pop(uid, None)
@@ -234,7 +261,7 @@ def clear_surveys():
     cur.execute("DELETE FROM surveys")
     conn.commit()
     conn.close()
-    reset_reminder_counts()  # Сброс счетчиков при очистке
+    reset_reminder_counts()
     logging.info("Таблица surveys очищена, счетчики напоминаний сброшены")
 
 
@@ -281,15 +308,12 @@ def export_excel() -> str | None:
 
 async def send_report():
     try:
-        # Очищаем старые отчеты перед созданием нового
         cleanup_old_reports()
-
         file = export_excel()
         if file:
             document = FSInputFile(file)
             await bot.send_document(GROUP_ID, document)
 
-            # Подсчитываем статистику для лога
             conn = sqlite3.connect(DB_PATH)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM surveys")
@@ -303,15 +327,12 @@ async def send_report():
             avg_text = f"Средние оценки: {averages[0]:.1f}/{averages[1]:.1f}/{averages[2]:.1f}" if averages[
                 0] else "Нет данных"
             
-            # <<< ИЗМЕНЕНИЕ: Заменено на logging.info >>>
             logging.info(f"📊 ОТЧЕТ ОТПРАВЛЕН | Файл: {file} | Всего ответов: {total_surveys} | Низких оценок: {low_ratings} | {avg_text}")
 
         else:
             await bot.send_message(GROUP_ID, "📊 Отчет за неделю: данных нет (никто не прошел опрос)")
-            # <<< ИЗМЕНЕНИЕ: Заменено на logging.info >>>
             logging.info("Отчет пустой - нет завершенных опросов. Отправлено уведомление.")
     except Exception as e:
-        # <<< ИЗМЕНЕНИЕ: Заменено на logging.error >>>
         logging.error(f"❌ ОШИБКА при отправке отчета: {e}", exc_info=True)
         await bot.send_message(GROUP_ID, f"Произошла ошибка при отправке отчета: {e}")
 
@@ -346,13 +367,10 @@ def yesno_keyboard() -> InlineKeyboardMarkup:
 # ---------------- HANDLERS ----------------
 @router.message(F.text == "/start")
 async def cmd_start(message: Message, state: FSMContext):
-    # <<< ИЗМЕНЕНИЕ: Заменено на logging.info >>>
     logging.info(
         f"👤 Команда /start от пользователя @{message.from_user.username or 'NoUsername'} (ID: {message.from_user.id})")
 
-    # Проверяем, есть ли пользователь в базе
     if user_exists(message.from_user.id):
-        # Проверяем, прошел ли опрос в текущем цикле
         if user_has_survey_this_cycle(message.from_user.id):
             await message.answer(
                 "Ты уже зарегистрирован и прошел опрос в текущем цикле, друг! 😎 Ожидай новый опрос по расписанию.")
@@ -384,39 +402,24 @@ async def save_company(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Спасибо за регистрацию! ✅")
 
-    # <<< ИЗМЕНЕНИЕ: Заменено на logging.info >>>
     logging.info(
         f"✅ НОВАЯ РЕГИСТРАЦИЯ | Пользователь: @{message.from_user.username or 'NoUsername'} (ID: {message.from_user.id}) | Компания: {company_name}")
 
-    # Автоматически запускаем опрос сразу после регистрации
     await asyncio.sleep(2)
     await message.answer("Пройдите опрос и оцените нашу работу по 5-ти балльной шкале.")
     await start_survey_for_user(message.from_user.id)
     logging.info(f"Опрос автоматически запущен для нового пользователя {message.from_user.id}")
 
 
-def _validate_rating(text: str) -> int | None:
-    if text and text.isdigit():
-        v = int(text)
-        if 1 <= v <= 5:
-            return v
-    return None
-
-
-# Добавляем обработчик для inline кнопок рейтинга
 @router.callback_query(F.data.startswith("rating_"))
 async def handle_rating_callback(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     rating = int(callback.data.split("_")[1])
-
-    # Определяем текущий вопрос по состоянию
     current_state = await state.get_state()
 
-    # Функция для отправки уведомления с полной информацией о пользователе
     async def send_low_rating_alert(param_name: str):
         if rating <= 3:
             try:
-                # Получаем данные пользователя из базы
                 conn = sqlite3.connect(DB_PATH)
                 cur = conn.cursor()
                 cur.execute("SELECT company FROM users WHERE tg_id=?", (callback.from_user.id,))
@@ -471,7 +474,6 @@ async def handle_yesno_callback(callback: CallbackQuery, state: FSMContext):
 
 @router.message(Form.q4)
 async def handle_q4(message: Message, state: FSMContext):
-    # Этот обработчик нужен только если пользователь напишет текст вместо нажатия кнопки
     await message.answer("Пожалуйста, выберите ответ с помощью кнопок выше ☝️")
 
 
@@ -483,7 +485,6 @@ async def handle_comment(message: Message, state: FSMContext):
     cur.execute("SELECT id, company FROM users WHERE tg_id=?", (message.from_user.id,))
     row = cur.fetchone()
     if not row:
-        # Эта логика на случай, если пользователь как-то дошел сюда без регистрации (маловероятно)
         cur.execute("INSERT INTO users (tg_id,username,company,registered_at,reminder_count) VALUES (?,?,?,?,?)",
                     (message.from_user.id, message.from_user.username or "", "", dt.datetime.now(TZ).isoformat(), 0))
         conn.commit()
@@ -496,16 +497,13 @@ async def handle_comment(message: Message, state: FSMContext):
     cur.execute("INSERT INTO surveys (user_id,q1,q2,q3,q4,comment,created_at) VALUES (?,?,?,?,?,?,?)",
                 (user_id_db, data['q1'], data['q2'], data['q3'], data['q4'], comment, dt.datetime.now(TZ).isoformat()))
 
-    # Сбрасываем счетчик напоминаний после успешного завершения опроса
     cur.execute("UPDATE users SET reminder_count = 0 WHERE tg_id = ?", (message.from_user.id,))
     conn.commit()
     conn.close()
 
-    # Очищаем из глобального счетчика
     global reminder_count
     reminder_count.pop(message.from_user.id, None)
 
-    # <<< ИЗМЕНЕНИЕ: Заменено на logging.info >>>
     username = message.from_user.username or "NoUsername"
     log_text = (f"✅ ОПРОС ЗАВЕРШЕН | Пользователь: @{username} (ID: {message.from_user.id}) | "
                 f"Компания: {company} | Оценки: {data['q1']}/{data['q2']}/{data['q3']} | "
@@ -539,7 +537,7 @@ async def send_survey_invites():
     for uid in ids:
         try:
             await bot.send_message(uid, "⭐ Пятничный короткий опрос — оцените нашу работу и оставьте комментарий.")
-            await asyncio.sleep(1) # Небольшая задержка, чтобы не попасть под антиспам
+            await asyncio.sleep(1)
             await start_survey_for_user(uid)
         except Exception as e:
             logging.warning(f"Не удалось отправить приглашение {uid}: {e}")
@@ -554,11 +552,9 @@ async def send_reminder(text: str):
     
     logging.info(f"Начинаю рассылку напоминаний для {len(ids)} пользователей.")
     for uid in ids:
-        # Увеличиваем счетчик напоминаний
         current_count = reminder_count.get(uid, 0) + 1
         reminder_count[uid] = current_count
 
-        # Обновляем в базе
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
         cur.execute("UPDATE users SET reminder_count = ? WHERE tg_id = ?", (current_count, uid))
@@ -576,11 +572,9 @@ async def send_reminder(text: str):
 # ---------------- ПЛАНИРОВЩИК ----------------
 async def setup_scheduler():
     scheduler = AsyncIOScheduler(timezone=TZ)
-    now = dt.datetime.now(TZ)
     if TEST_MODE:
-        # Ускоренные интервалы для отладки
+        now = dt.datetime.now(TZ)
         logging.warning("🧪 ТЕСТОВЫЙ РЕЖИМ: ускоренные интервалы")
-
         scheduler.add_job(send_report, "interval", seconds=300, next_run_time=now + dt.timedelta(seconds=60), id="send_report")
         scheduler.add_job(clear_surveys, "interval", seconds=300, next_run_time=now + dt.timedelta(seconds=65), id="clear_surveys")
         scheduler.add_job(send_survey_invites, "interval", seconds=300, next_run_time=now + dt.timedelta(seconds=70), id="send_invites")
@@ -588,7 +582,6 @@ async def setup_scheduler():
         scheduler.add_job(send_reminder, "interval", seconds=300, args=["🔔 Напоминание 2."], next_run_time=now + dt.timedelta(seconds=190), id="reminder2")
         scheduler.add_job(send_reminder, "interval", seconds=300, args=["🔔 Напоминание 3."], next_run_time=now + dt.timedelta(seconds=250), id="reminder3")
         scheduler.add_job(delete_nonresponders, "interval", seconds=300, next_run_time=now + dt.timedelta(seconds=280), id="delete_users")
-        # <<< ИЗМЕНЕНИЕ: Отправка логов в тестовом режиме >>>
         scheduler.add_job(send_and_clear_logs, "interval", seconds=300, next_run_time=now + dt.timedelta(seconds=290), id="send_logs_test")
 
     else:
@@ -605,9 +598,10 @@ async def setup_scheduler():
         scheduler.add_job(send_reminder, "cron", day_of_week="mon", hour=10, minute=0, args=[
             "Последнее напоминание по прошлой неделе. Если что-то было не так — особенно важно сообщить сейчас, чтобы мы оперативно исправили ситуацию."],
                           id="reminder3")
-        scheduler.add_job(delete_nonresponders, "cron", day_of_week="mon", hour=10, minute=5, id="delete_users")
         
-        # <<< ИЗМЕНЕНИЕ: Новая задача на отправку логов >>>
+        # <<< ИЗМЕНЕНИЕ: Удаление происходит через 30 минут после напоминания >>>
+        scheduler.add_job(delete_nonresponders, "cron", day_of_week="mon", hour=10, minute=30, id="delete_users")
+        
         scheduler.add_job(send_and_clear_logs, "cron", hour=21, minute=0, id="send_and_clear_logs")
         
     scheduler.start()
@@ -616,8 +610,10 @@ async def setup_scheduler():
 
 # ---------------- ЗАПУСК ----------------
 async def main():
-    # <<< ИЗМЕНЕНИЕ: Настройка логирования вызывается в самом начале >>>
     setup_logging()
+    
+    # <<< ИЗМЕНЕНИЕ: Регистрация Middleware для проверки времени работы >>>
+    dp.update.middleware.register(OperatingTimeMiddleware())
     
     init_db()
     await setup_scheduler()
@@ -626,5 +622,4 @@ async def main():
 
 
 if __name__ == "__main__":
-
     asyncio.run(main())
